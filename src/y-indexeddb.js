@@ -107,7 +107,19 @@ export class IndexeddbPersistence extends Observable {
     this._storeUpdate = (update, origin) => {
       if (this.db && origin !== this) {
         const [updatesStore] = idb.transact(/** @type {IDBDatabase} */ (this.db), [updatesStoreName])
-        idb.addAutoKey(updatesStore, update)
+        // If this write's transaction is aborted, the update is not in the store.
+        // Re-store the full document state so the change is not lost on reload.
+        // Retry the full-state write up to 3 times if the recovery write is aborted too.
+        /** @param {number} n */
+        const recover = n => {
+          if (n <= 0) return
+          const [recoveryStore] = idb.transact(/** @type {IDBDatabase} */ (this.db), [updatesStoreName])
+          recoveryStore.transaction.onabort = () => recover(n - 1)
+          idb.addAutoKey(recoveryStore, Y.encodeStateAsUpdate(this.doc)).catch(() => {})
+        }
+        updatesStore.transaction.onabort = () => recover(3)
+        // A failed add is recovered by onabort above; do not leave its rejection unhandled.
+        idb.addAutoKey(updatesStore, update).catch(() => {})
         if (++this._dbsize >= PREFERRED_TRIM_SIZE) {
           // debounce store call
           if (this._storeTimeoutId !== null) {
